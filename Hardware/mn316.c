@@ -2,8 +2,10 @@
 #include "stm32f10x.h"
 #include "Delay.h"
 #include "Usart.h"
+#include "cJSON.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifndef USE_WIFI
 #define USE_WIFI 0
@@ -16,9 +18,92 @@ static unsigned short mn316_cntPre = 0;
 static char mn316_cmd_buf[768];
 static char mn316_topic_buf[128];
 static char mn316_payload_buf[512];
+static char mn316_hex_payload_buf[1537];
+static char mn316_publish_cmd_buf[1700];
 
 uint8_t ESP8266_INIT_OK = 0;
 uint8_t MN316_Connected = 0;
+
+#define MN316_MAX_RETRY_COUNT   3U
+#define MN316_RETRY_INTERVAL_MS 50U
+
+static _Bool MN316_SendCmdUntilAck(char *cmd, char *res);
+
+static void MN316_BytesToHex(const unsigned char *src, unsigned short len, char *dst)
+{
+	static const char hex_table[] = "0123456789ABCDEF";
+	unsigned short i;
+
+	for(i = 0; i < len; i++)
+	{
+		dst[(unsigned short)(i * 2U)] = hex_table[(src[i] >> 4) & 0x0F];
+		dst[(unsigned short)(i * 2U + 1U)] = hex_table[src[i] & 0x0F];
+	}
+	dst[(unsigned short)(len * 2U)] = '\0';
+}
+
+static uint8_t MN316_PublishPayloadHex(const char *topic, const char *payload)
+{
+	unsigned short payload_len;
+	uint8_t ok;
+
+	if(!MN316_Connected || topic == NULL || payload == NULL)
+	{
+		return 0U;
+	}
+
+	payload_len = (unsigned short)strlen(payload);
+	if(payload_len > 768U)
+	{
+		DEBUG_LOG("MN316 payload too long: %d\r\n", payload_len);
+		return 0U;
+	}
+
+	MN316_BytesToHex((const unsigned char *)payload, payload_len, mn316_hex_payload_buf);
+	sprintf(mn316_publish_cmd_buf, "AT+MQTTPUB=\"%s\",0,0,0,%u,\"%s\"\r\n",
+	        topic,
+	        payload_len,
+	        mn316_hex_payload_buf);
+	ok = (uint8_t)(MN316_SendCmdUntilAck(mn316_publish_cmd_buf, "OK") == 0);
+	return ok;
+}
+
+static void MN316_BestEffortCleanup(void)
+{
+	DEBUG_LOG("1.1 AT+MQTTDISC - Cleanup old MQTT connection\r\n");
+	MN316_SendCmdWithTimeout("AT+MQTTDISC\r\n", "OK", 20);
+	Delay_ms(500);
+
+	DEBUG_LOG("1.2 AT+MQTTDEL - Cleanup old MQTT client\r\n");
+	MN316_SendCmdWithTimeout("AT+MQTTDEL\r\n", "OK", 20);
+	Delay_ms(500);
+}
+
+static _Bool MN316_SendCmdUntilAck(char *cmd, char *res)
+{
+	unsigned char retry = 0;
+
+	for(retry = 0; retry < MN316_MAX_RETRY_COUNT; retry++)
+	{
+		if(MN316_SendCmdWithTimeout(cmd, res, 10) == 0)
+		{
+			return 0;
+		}
+
+		if((retry + 1U) < MN316_MAX_RETRY_COUNT)
+		{
+			Delay_ms(MN316_RETRY_INTERVAL_MS);
+		}
+	}
+
+	DEBUG_LOG("MN316 command failed after %d retries: %s", MN316_MAX_RETRY_COUNT, cmd);
+	if(cmd[strlen(cmd) - 1] != '\n')
+	{
+		DEBUG_LOG("\r\n");
+	}
+
+	return 1;
+}
 
 void MN316_Clear(void)
 {
@@ -45,7 +130,7 @@ _Bool MN316_SendCmdWithTimeout(char *cmd, char *res, unsigned short timeOut)
 {
 	MN316_Clear();
 	Usart_SendString(MN316_USART, (unsigned char *)cmd, strlen((const char *)cmd));
-	Delay_ms(50);
+	Delay_ms(10);
 	
 	while(timeOut--)
 	{
@@ -69,7 +154,15 @@ _Bool MN316_SendCmdWithTimeout(char *cmd, char *res, unsigned short timeOut)
 	if(mn316_cnt > 0 && mn316_cnt < MN316_RX_MAX)
 	{
 		mn316_rx_buf[mn316_cnt] = '\0';
-		
+		DEBUG_LOG("MN316 timeout, last response: %s\r\n", mn316_rx_buf);
+	}
+	else
+	{
+		DEBUG_LOG("MN316 timeout, no response for cmd: %s", cmd);
+		if(cmd[strlen(cmd) - 1] != '\n')
+		{
+			DEBUG_LOG("\r\n");
+		}
 	}
 	
 	return 1;
@@ -85,7 +178,7 @@ static _Bool MN316_WaitModuleReady(unsigned short timeout_ms)
 	unsigned short elapsed = 0;
 	
 	MN316_Clear();
-	DEBUG_LOG("MN316_WaitModuleReady: Waiting for module ready...");
+	DEBUG_LOG("MN316_WaitModuleReady: Waiting for module ready...\r\n");
 	
 	while(elapsed < timeout_ms)
 	{
@@ -97,7 +190,7 @@ static _Bool MN316_WaitModuleReady(unsigned short timeout_ms)
 			if(strstr((char *)mn316_rx_buf, "MODULE_READY") != NULL ||
 			   strstr((char *)mn316_rx_buf, "^SIMST:1") != NULL)
 			{
-				DEBUG_LOG("MN316_WaitModuleReady: Module is ready, URC: %s", mn316_rx_buf);
+				DEBUG_LOG("MN316_WaitModuleReady: Module is ready, URC: %s\r\n", mn316_rx_buf);
 				MN316_Clear();
 				return 0;
 			}
@@ -107,7 +200,7 @@ static _Bool MN316_WaitModuleReady(unsigned short timeout_ms)
 		elapsed += 100;
 	}
 	
-	DEBUG_LOG("MN316_WaitModuleReady: Timeout, module may not be ready yet");
+	DEBUG_LOG("MN316_WaitModuleReady: Timeout, module may not be ready yet\r\n");
 	return 1;
 }
 
@@ -272,71 +365,44 @@ unsigned char *MN316_GetIPD(unsigned short timeOut)
 
 void MN316_Init(void)
 {
+	char cfgCmd[256];
+
 	MN316_Clear();
-	
-	DEBUG_LOG("0. AT - Test MCU-MN316 communication");
-	
-	DEBUG_LOG("Sending: AT\\r\\n");
-	
-	unsigned char attempt = 0;
-	for(attempt = 0; attempt < 10; attempt++)
-	{
-		if(MN316_SendCmdWithTimeout("AT\r\n", "OK", 500) == 0)
-			break;
+	MN316_Connected = 0;
+	ESP8266_INIT_OK = 0;
 
-		DEBUG_LOG("MN316 AT command failed, retrying... (retry: %d)", attempt + 1);
-		Delay_ms(100);
-	}
-
-	if(attempt >= 10)
+	DEBUG_LOG("1. AT - Test MCU-MN316 communication\r\n");
+	DEBUG_LOG("Sending: AT\\r\\n\r\n");
+	if(MN316_SendCmdUntilAck("AT\r\n", "OK") != 0)
 	{
-		DEBUG_LOG("MN316 AT command failed after 10 retries");
-		DEBUG_LOG("Please check:");
-		DEBUG_LOG("1. MN316 module power supply");
-		DEBUG_LOG("2. USART2 TX/RX connection");
-		DEBUG_LOG("3. Baud rate (should be 9600)");
+		DEBUG_LOG("MN316 init failed on AT\r\n");
 		return;
 	}
 
+	MN316_BestEffortCleanup();
+
 	Delay_ms(1000);
-	DEBUG_LOG("1. AT+MQTTCFG - Configure MQTT parameters");
-	char cfgCmd[256];
+	DEBUG_LOG("2. AT+MQTTCFG - Configure MQTT parameters\r\n");
 	sprintf(cfgCmd, "AT+MQTTCFG=\"%s\",%s,\"%s\",60,\"\",\"\",1\r\n",
 					SERVER_HOST, SERVER_PORT, CLIENT_ID);
-	for(attempt = 0; attempt < 10; attempt++){
-	if(MN316_SendCmdWithTimeout(cfgCmd, "OK", 1000))
-		DEBUG_LOG("MN316 MQTTCFG faileds");
-	else break;
-	Delay_ms(3000*attempt);
-}
-	DEBUG_LOG("MN316 MQTTCFG success");
-	Delay_ms(2000);
-	DEBUG_LOG("2. AT+MQTTOPEN - Connect to MQTT server");
-for(attempt = 0; attempt < 10; attempt++){
-	if(MN316_SendCmdWithTimeout("AT+MQTTOPEN=0,0,0,0,0,\"\",\"\"\r\n", "OK", 1000)==0)
-		break;
-		DEBUG_LOG("MN316 MQTTOPEN failed");
-		Delay_ms(attempt*3000);
+	if(MN316_SendCmdUntilAck(cfgCmd, "OK") != 0)
+	{
+		DEBUG_LOG("MN316 init failed on MQTTCFG\r\n");
+		return;
 	}
-	DEBUG_LOG("MN316 MQTTOPEN success");
-	Delay_ms(3000);
-	DEBUG_LOG("3. AT+MQTTSUB - Subscribe to topic");
-		char subCmd[128];
-		sprintf(subCmd, "AT+MQTTSUB=\"/hxy_1150/sub\",1\r\n");
-		for(attempt = 0; attempt < 10; attempt++){
-			if(!MN316_SendCmdWithTimeout(subCmd, "OK", 300))
-				break;
-		DEBUG_LOG("MN316 MQTTSUB failed");
-		DEBUG_LOG("MN316 AT command failed, retrying... (retry: %d)", attempt + 1);
-		Delay_ms(3000);
+	DEBUG_LOG("MN316 MQTTCFG success\r\n");
+	Delay_ms(1000);
+	DEBUG_LOG("3. AT+MQTTOPEN - Connect to MQTT server\r\n");
+	if(MN316_SendCmdUntilAck("AT+MQTTOPEN=0,0,0,0,0,\"\",\"\"\r\n", "OK") != 0)
+	{
+		DEBUG_LOG("MN316 init failed on MQTTOPEN\r\n");
+		return;
 	}
-			
-	DEBUG_LOG("MN316 MQTTSUB success");
-	Delay_ms(500);
+	DEBUG_LOG("MN316 MQTTOPEN success\r\n");
 	ESP8266_INIT_OK = 1;
 	MN316_Connected = 1;
-	DEBUG_LOG("4. MN316 Init OK - MN316 initialization success");
-	DEBUG_LOG("MN316 initialization [OK]");
+	DEBUG_LOG("4. MN316 Init OK - MQTT connected\r\n");
+	DEBUG_LOG("MN316 initialization [OK]\r\n");
 }
 
 uint8_t MN316_IsConnected(void)
@@ -344,37 +410,98 @@ uint8_t MN316_IsConnected(void)
 	return MN316_Connected;
 }
 
-void MN316_PublishCard(const char *trip_id, const char *card_uuid, uint8_t warehouse)
+uint8_t MN316_PublishCard(const char *trip_id, const char *card_uuid, uint8_t warehouse)
 {
-	char payload[256];
-	char cmd[384];
+	cJSON *root;
+	char *payload;
+	uint8_t ok;
 	
-	if(!MN316_Connected) return;
+	if(!MN316_Connected) return 0U;
 	
-	sprintf(payload, "{\"trip_id\":\"%s\",\"card_uuid\":\"%s\",\"warehouse\":%d}", 
-			trip_id, card_uuid, warehouse);
-	
-	sprintf(cmd, "AT+MQTTPUB=\"%s\",0,0,0,0,\"%s\"\r\n", MQTT_TOPIC_CARD, payload);
+	root = cJSON_CreateObject();
+	if(root == NULL)
+	{
+		DEBUG_LOG("MQTT Publish Card JSON create failed\r\n");
+		return 0U;
+	}
+
+	cJSON_AddStringToObject(root, "trip_id", trip_id != NULL ? trip_id : "");
+	cJSON_AddStringToObject(root, "card_uuid", card_uuid != NULL ? card_uuid : "");
+	cJSON_AddNumberToObject(root, "warehouse", warehouse);
+	payload = cJSON_PrintBuffered(root, 128, 0);
+	cJSON_Delete(root);
+	if(payload == NULL)
+	{
+		DEBUG_LOG("MQTT Publish Card JSON print failed\r\n");
+		return 0U;
+	}
 	
 	DEBUG_LOG("MQTT Publish Card: %s", payload);
-	MN316_SendCmdWithTimeout(cmd, "OK", 2000);
+	ok = MN316_PublishPayloadHex(MQTT_TOPIC_CARD, payload);
+	free(payload);
+	if(!ok)
+	{
+		DEBUG_LOG("MQTT Publish Card failed\r\n");
+	}
+	return ok;
 }
 
-void MN316_PublishTransport(const char *trip_id, float temp, float humi, 
-                            const char *lon, const char *lat, const char *time)
+uint8_t MN316_PublishManifest(const char *payload)
 {
-	char payload[256];
-	char cmd[512];
+	uint8_t ok;
+
+	if(!MN316_Connected || payload == NULL) return 0U;
+
+	DEBUG_LOG("MQTT Publish Manifest: %s", payload);
+	ok = MN316_PublishPayloadHex(MQTT_TOPIC_MANIFEST, payload);
+	if(!ok)
+	{
+		DEBUG_LOG("MQTT Publish Manifest failed\r\n");
+	}
+	return ok;
+}
+
+uint8_t MN316_PublishTransport(const char *trip_id, float temp, float humi,
+                               const char *lon, const char *lat,
+                               const char *date, const char *time, const char *address)
+{
+	cJSON *root;
+	char *payload;
+	uint8_t ok;
 	
-	if(!MN316_Connected) return;
+	if(!MN316_Connected) return 0U;
 	
-	sprintf(payload, "{\"trip_id\":\"%s\",\"temp\":%.1f,\"humi\":%.1f,\"lon\":\"%s\",\"lat\":\"%s\",\"time\":\"%s\"}", 
-			trip_id, temp, humi, lon, lat, time);
-	
-	sprintf(cmd, "AT+MQTTPUB=\"%s\",0,0,0,0,\"%s\"\r\n", MQTT_TOPIC_TRANSPORT, payload);
+	root = cJSON_CreateObject();
+	if(root == NULL)
+	{
+		DEBUG_LOG("MQTT Publish Transport JSON create failed\r\n");
+		return 0U;
+	}
+
+	cJSON_AddStringToObject(root, "trip_id", trip_id != NULL ? trip_id : "");
+	cJSON_AddNumberToObject(root, "temp", temp);
+	cJSON_AddNumberToObject(root, "humi", humi);
+	cJSON_AddStringToObject(root, "lon", lon != NULL ? lon : "");
+	cJSON_AddStringToObject(root, "lat", lat != NULL ? lat : "");
+	cJSON_AddStringToObject(root, "date", date != NULL ? date : "");
+	cJSON_AddStringToObject(root, "time", time != NULL ? time : "");
+	cJSON_AddStringToObject(root, "address", address != NULL ? address : "");
+	payload = cJSON_PrintBuffered(root, 192, 0);
+	cJSON_Delete(root);
+	if(payload == NULL)
+	{
+		DEBUG_LOG("MQTT Publish Transport JSON print failed\r\n");
+		return 0U;
+	}
 	
 	DEBUG_LOG("MQTT Publish Transport: %s", payload);
-	MN316_SendCmdWithTimeout(cmd, "OK", 2000);
+	ok = MN316_PublishPayloadHex(MQTT_TOPIC_TRANSPORT, payload);
+	free(payload);
+	if(!ok)
+	{
+		DEBUG_LOG("MQTT Publish Transport failed\r\n");
+	}
+	return ok;
 }
 
 void USART3_IRQHandler(void)

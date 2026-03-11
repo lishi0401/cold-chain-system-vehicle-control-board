@@ -1,4 +1,4 @@
-#include "stm32f10x.h"
+#include "Usart.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -24,7 +24,9 @@ void Usart_SendString(USART_TypeDef* USARTx, uint8_t *str, uint16_t len)
     for (i = 0; i < len; i++)
     {
         USART_SendData(USARTx, str[i]);
-        while (USART_GetFlagStatus(USARTx, USART_FLAG_TXE) == RESET);
+        while (USART_GetFlagStatus(USARTx, USART_FLAG_TXE) == RESET)
+        {
+        }
     }
 }
 
